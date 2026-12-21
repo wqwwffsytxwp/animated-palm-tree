@@ -1,0 +1,9 @@
+node_modules/
+.rin/
+.wrangler/
+data/
+.env
+.env.*
+!.env.example
+bun.lock
+bun.lockb

@@ -1,0 +1,153 @@
+name: Sync Upstream Template
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1" # Weekly on Mondays at 04:00 UTC
+
+concurrency:
+  group: sync-rin-template
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    name: Sync from openRin/rin-template
+    if: github.repository != 'openRin/rin-template'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.TEMPLATE_SYNC_TOKEN || github.token }}
+
+      - name: Sync managed template files
+        env:
+          GH_TOKEN: ${{ secrets.TEMPLATE_SYNC_TOKEN || github.token }}
+          BASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_DIR="/tmp/rin-template-upstream"
+          BRANCH="chore/sync-rin-template"
+          BASE_BRANCH="${BASE_BRANCH:-main}"
+
+          rm -rf "${UPSTREAM_DIR}"
+          git clone --depth 1 --branch main https://github.com/openRin/rin-template.git "${UPSTREAM_DIR}"
+          UPSTREAM_FULL_SHA="$(git -C "${UPSTREAM_DIR}" rev-parse HEAD)"
+          UPSTREAM_SHA="$(git -C "${UPSTREAM_DIR}" rev-parse --short HEAD)"
+
+          MANAGED_FILES=(
+            "package.json"
+            ".gitignore"
+            ".github/workflows/deploy.yml"
+            ".github/workflows/sync-template.yml"
+          )
+
+          COPIED_FILES=()
+          for file in "${MANAGED_FILES[@]}"; do
+            if [ -f "${UPSTREAM_DIR}/${file}" ]; then
+              mkdir -p "$(dirname "${file}")"
+              cp "${UPSTREAM_DIR}/${file}" "${file}"
+              COPIED_FILES+=("${file}")
+            fi
+          done
+          rm -rf "${UPSTREAM_DIR}"
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already up to date with openRin/rin-template (${UPSTREAM_SHA})."
+            exit 0
+          fi
+
+          git add -- "${COPIED_FILES[@]}"
+          DIFF_STAT="$(git diff --cached --stat)"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git commit -m "chore: sync openRin/rin-template (${UPSTREAM_SHA})"
+
+          if git ls-remote --exit-code --heads origin "${BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth 1 origin "${BRANCH}"
+            if git diff --quiet FETCH_HEAD HEAD; then
+              EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+              if [ -n "${EXISTING_PR}" ]; then
+                echo "Open PR #${EXISTING_PR} already matches openRin/rin-template (${UPSTREAM_SHA})."
+                exit 0
+              fi
+            fi
+          fi
+
+          PUSH_LOG="/tmp/sync-push.log"
+          if git push --force origin "${BRANCH}" 2>"${PUSH_LOG}"; then
+            PR_TITLE="chore: sync openRin/rin-template updates"
+            PR_BODY_FILE="/tmp/sync-pr-body.md"
+            cat > "${PR_BODY_FILE}" <<EOF
+          Syncs managed template files from [\`openRin/rin-template@${UPSTREAM_SHA}\`](https://github.com/openRin/rin-template/commit/${UPSTREAM_FULL_SHA}).
+
+          ### Summary of Changes
+
+          \`\`\`text
+          ${DIFF_STAT}
+          \`\`\`
+
+          > **Preserved files:** \`wrangler.jsonc\`, \`rin.config.ts\`, and \`README*\` files are never modified by this workflow.
+          EOF
+
+            EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "${EXISTING_PR}" ]; then
+              gh pr edit "${EXISTING_PR}" --title "${PR_TITLE}" --body-file "${PR_BODY_FILE}"
+              echo "Updated open PR #${EXISTING_PR}."
+            else
+              gh pr create \
+                --base "${BASE_BRANCH}" \
+                --head "${BRANCH}" \
+                --title "${PR_TITLE}" \
+                --body-file "${PR_BODY_FILE}"
+            fi
+            exit 0
+          fi
+
+          cat "${PUSH_LOG}" >&2
+          if grep -qiE "refusing to allow .* to create or update workflow|without \`workflow\` permission" "${PUSH_LOG}"; then
+            ISSUE_TITLE="Upstream openRin/rin-template update available"
+            ISSUE_BODY_FILE="/tmp/sync-issue-body.md"
+            cat > "${ISSUE_BODY_FILE}" <<EOF
+          Upstream updates are available in [\`openRin/rin-template@${UPSTREAM_SHA}\`](https://github.com/openRin/rin-template/commit/${UPSTREAM_FULL_SHA}) ([commit history](https://github.com/openRin/rin-template/commits/main)).
+
+          GitHub's default \`GITHUB_TOKEN\` cannot push changes under \`.github/workflows/\`, so an automatic pull request could not be opened.
+
+          ### Pending Changes
+
+          \`\`\`text
+          ${DIFF_STAT}
+          \`\`\`
+
+          ### Sync Locally (preserves \`wrangler.jsonc\` & \`rin.config.ts\`)
+
+          \`\`\`bash
+          git clone --depth 1 https://github.com/openRin/rin-template.git /tmp/rin-template-upstream
+          mkdir -p .github/workflows && cp /tmp/rin-template-upstream/package.json /tmp/rin-template-upstream/.gitignore . && cp /tmp/rin-template-upstream/.github/workflows/deploy.yml /tmp/rin-template-upstream/.github/workflows/sync-template.yml .github/workflows/
+          rm -rf /tmp/rin-template-upstream && git diff --stat
+          \`\`\`
+
+          ### Optional: Enable Automatic Workflow PRs
+
+          Create a Personal Access Token with \`workflow\` scope (classic PAT: \`repo\` + \`workflow\`, or fine-grained PAT with **Contents**, **Pull requests**, and **Workflows** read & write) and add it as an Actions secret named \`TEMPLATE_SYNC_TOKEN\` under **Settings → Secrets and variables → Actions → Secrets**.
+          EOF
+
+            EXISTING_ISSUE="$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+            if [ -n "${EXISTING_ISSUE}" ]; then
+              gh issue edit "${EXISTING_ISSUE}" --body-file "${ISSUE_BODY_FILE}"
+              echo "::notice::Updated issue #${EXISTING_ISSUE} because the token cannot update .github/workflows/*.yml (set optional TEMPLATE_SYNC_TOKEN for automatic PRs)."
+            else
+              gh issue create --title "${ISSUE_TITLE}" --body-file "${ISSUE_BODY_FILE}"
+              echo "::notice::Opened an issue for manual sync because the token cannot update .github/workflows/*.yml (set optional TEMPLATE_SYNC_TOKEN for automatic PRs)."
+            fi
+            exit 0
+          fi
+
+          exit 1

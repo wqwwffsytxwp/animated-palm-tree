@@ -1,0 +1,308 @@
+name: Deploy OpenRin Blog
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release channel (release, nightly, dev) or exact version (e.g. 1.2.0). Legacy 'rc'/'alpha' map to 'release'. Warning: dev builds from openRin/sdk + openRin/Rin main source and may be unstable."
+        type: string
+        required: false
+  # Uncomment to auto-upgrade on a weekly schedule (Mondays at 02:00 UTC):
+  # schedule:
+  #   - cron: "0 2 * * 1"
+
+concurrency:
+  group: deploy-rin-blog
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy to Cloudflare Workers
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Resolve Release Channel / Version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          VAR_RIN_VERSION: ${{ vars.RIN_VERSION }}
+        run: |
+          RAW="${INPUT_VERSION:-${VAR_RIN_VERSION:-release}}"
+          RAW="$(printf '%s' "${RAW}" | xargs)"
+          RAW="${RAW#v}"
+          case "${RAW}" in
+            ""|"release"|"latest")
+              RIN_VERSION="release"
+              NPM_SPEC="latest"
+              INSTALL_MODE="npm"
+              ;;
+            "rc"|"alpha")
+              echo "::notice::Channel '${RAW}' has been merged into 'release'; resolving to 'release' (latest)."
+              RIN_VERSION="release"
+              NPM_SPEC="latest"
+              INSTALL_MODE="npm"
+              ;;
+            "nightly")
+              RIN_VERSION="${RAW}"
+              NPM_SPEC="${RAW}"
+              INSTALL_MODE="npm"
+              ;;
+            "dev")
+              RIN_VERSION="dev"
+              NPM_SPEC=""
+              INSTALL_MODE="source"
+              echo "::warning::RIN_VERSION=dev builds directly from openRin/sdk@main and openRin/Rin@main source (not published to npm). The dev channel may contain breaking or unstable changes — back up your D1 database before deploying and avoid using dev in production."
+              ;;
+            "beta")
+              echo "::error::Channel 'beta' has been removed. Use one of the supported channels (release, nightly, dev) or an exact semver version (e.g. 1.2.0)."
+              exit 1
+              ;;
+            *)
+              RIN_VERSION="${RAW}"
+              NPM_SPEC="${RAW}"
+              INSTALL_MODE="npm"
+              ;;
+          esac
+          echo "rin_version=${RIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "npm_spec=${NPM_SPEC}" >> "$GITHUB_OUTPUT"
+          echo "install_mode=${INSTALL_MODE}" >> "$GITHUB_OUTPUT"
+          if [ "${INSTALL_MODE}" = "source" ]; then
+            echo "Resolved RIN_VERSION=${RIN_VERSION} -> source build from openRin/sdk@main + openRin/Rin@main"
+          else
+            echo "Resolved RIN_VERSION=${RIN_VERSION} -> @openrin/preset-blog@${NPM_SPEC}"
+          fi
+
+      - name: Install @openrin/preset-blog
+        if: steps.resolve.outputs.install_mode != 'source'
+        env:
+          NPM_SPEC: ${{ steps.resolve.outputs.npm_spec }}
+        run: |
+          bun -e '
+            const spec = process.env.NPM_SPEC || "latest";
+            const pkg = JSON.parse(await Bun.file("package.json").text());
+            pkg.dependencies = { ...(pkg.dependencies ?? {}), "@openrin/preset-blog": spec };
+            await Bun.write("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          rm -f bun.lock
+          bun install --no-cache
+          INSTALLED=$(bun -e 'console.log(JSON.parse(await Bun.file("node_modules/@openrin/preset-blog/package.json").text()).version)')
+          echo "Installed @openrin/preset-blog@${INSTALLED}"
+
+      - name: Build & Install @openrin/preset-blog from openRin/sdk + openRin/Rin main
+        id: source_build
+        if: steps.resolve.outputs.install_mode == 'source'
+        run: |
+          set -euo pipefail
+          SDK_SRC="/tmp/sdk-src"
+          RIN_SRC="/tmp/rin-src"
+          TARBALL_DIR="/tmp/rin-tarballs"
+          rm -rf "${SDK_SRC}" "${RIN_SRC}" "${TARBALL_DIR}"
+          mkdir -p "${TARBALL_DIR}"
+
+          git clone --depth 1 --branch main https://github.com/openRin/sdk.git "${SDK_SRC}"
+          git clone --depth 1 --branch main https://github.com/openRin/Rin.git "${RIN_SRC}"
+          SDK_SHA="$(git -C "${SDK_SRC}" rev-parse --short HEAD)"
+          RIN_SHA="$(git -C "${RIN_SRC}" rev-parse --short HEAD)"
+          echo "rin_sha=${RIN_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Building all @openrin/* packages from openRin/sdk@main (${SDK_SHA}) + openRin/Rin@main (${RIN_SHA})..."
+
+          (
+            cd "${RIN_SRC}"
+            bun run scripts/link-local-sdk.ts "${SDK_SRC}"
+            bun run blog:build
+          )
+
+          SDK_SRC="${SDK_SRC}" RIN_SRC="${RIN_SRC}" TARBALL_DIR="${TARBALL_DIR}" bun -e '
+            import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+            import { join, resolve } from "node:path";
+
+            const sdkSrc = process.env.SDK_SRC!;
+            const rinSrc = process.env.RIN_SRC!;
+            const tarballDir = process.env.TARBALL_DIR!;
+            const localSdkTarballDir = resolve(rinSrc, ".rin/local-sdk-tarballs");
+            const { BLOG_PACKAGE_DIRS } = await import(resolve(rinSrc, "scripts/lib/blog-manifest.ts"));
+
+            const tarballs: Record<string, string> = {};
+            const sdkVersions: Record<string, string> = {};
+            const sdkPackagesRoot = resolve(sdkSrc, "packages");
+            let sdkCount = 0;
+
+            for (const entry of readdirSync(sdkPackagesRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+              if (!entry.isDirectory()) continue;
+              const distPkgPath = resolve(sdkPackagesRoot, entry.name, "dist/package.json");
+              if (!existsSync(distPkgPath)) continue;
+              const distPkg = JSON.parse(readFileSync(distPkgPath, "utf8")) as { name: string; version: string };
+              const expectedFilename = `${distPkg.name.replace(/^@/, "").replace(/\//g, "-")}-${distPkg.version}.tgz`;
+              const srcTarball = join(localSdkTarballDir, expectedFilename);
+              if (!existsSync(srcTarball)) {
+                throw new Error(`Missing packed SDK tarball for ${distPkg.name}: ${srcTarball}`);
+              }
+              const destTarball = join(tarballDir, expectedFilename);
+              copyFileSync(srcTarball, destTarball);
+              tarballs[distPkg.name] = `file:${destTarball}`;
+              sdkVersions[distPkg.name] = distPkg.version;
+              sdkCount++;
+            }
+
+            const packedSdkFiles = readdirSync(localSdkTarballDir).filter((f) => f.endsWith(".tgz"));
+            if (sdkCount !== packedSdkFiles.length) {
+              throw new Error(`SDK tarball count mismatch: matched ${sdkCount}, found ${packedSdkFiles.length}`);
+            }
+
+            let blogCount = 0;
+            for (const dir of BLOG_PACKAGE_DIRS) {
+              const distDir = resolve(rinSrc, dir, "dist");
+              const distPkgPath = join(distDir, "package.json");
+              const distPkg = JSON.parse(readFileSync(distPkgPath, "utf8")) as {
+                name: string;
+                dependencies?: Record<string, string>;
+                optionalDependencies?: Record<string, string>;
+                peerDependencies?: Record<string, string>;
+              };
+              let rewritten = false;
+              for (const section of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
+                const deps = distPkg[section];
+                if (!deps) continue;
+                for (const [depName, spec] of Object.entries(deps)) {
+                  if (spec.startsWith("file:") && sdkVersions[depName]) {
+                    deps[depName] = sdkVersions[depName];
+                    rewritten = true;
+                  }
+                }
+              }
+              if (rewritten) {
+                writeFileSync(distPkgPath, JSON.stringify(distPkg, null, 2) + "\n");
+              }
+              const proc = Bun.spawnSync(["npm", "pack", "--silent", "--pack-destination", tarballDir], {
+                cwd: distDir,
+                stdout: "pipe",
+                stderr: "pipe",
+              });
+              if (proc.exitCode !== 0) {
+                throw new Error(`npm pack failed for ${distPkg.name}: ${proc.stderr.toString()}`);
+              }
+              const filename = proc.stdout.toString().trim().split(/\r?\n/).pop()!;
+              tarballs[distPkg.name] = `file:${join(tarballDir, filename)}`;
+              blogCount++;
+            }
+
+            const pkg = JSON.parse(await Bun.file("package.json").text());
+            pkg.dependencies = { ...(pkg.dependencies ?? {}), "@openrin/preset-blog": tarballs["@openrin/preset-blog"] };
+            pkg.overrides = { ...(pkg.overrides ?? {}), ...tarballs };
+            await Bun.write("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            console.log(`Wired ${Object.keys(tarballs).length} @openrin/* tarballs (${sdkCount} SDK + ${blogCount} blog) into ${tarballDir}`);
+          '
+
+          rm -f bun.lock
+          bun install --no-cache
+          INSTALLED=$(bun -e 'console.log(JSON.parse(await Bun.file("node_modules/@openrin/preset-blog/package.json").text()).version)')
+          echo "Installed @openrin/preset-blog@${INSTALLED} (built from openRin/sdk@main ${SDK_SHA} + openRin/Rin@main ${RIN_SHA})"
+
+      - name: Check Cloudflare Secrets
+        id: check_secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ "${GITHUB_REPOSITORY}" = "openRin/rin-template" ]; then
+            echo "::notice::Template repository detected; running build + typecheck verification only."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "${CF_TOKEN}" ] && [ -n "${CF_ACCOUNT}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Cloudflare deploy because CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets are not configured."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & Typecheck Verification
+        if: github.repository == 'openRin/rin-template' || steps.check_secrets.outputs.configured != 'true'
+        env:
+          RIN_VERSION: ${{ steps.resolve.outputs.rin_version }}
+          RIN_COMMIT_SHA: ${{ steps.source_build.outputs.rin_sha }}
+          RIN_PLUGINS: ${{ vars.RIN_PLUGINS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run typecheck
+          bun run build
+
+      - name: Build, Migrate & Deploy Worker
+        id: deploy
+        if: github.repository != 'openRin/rin-template' && steps.check_secrets.outputs.configured == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RIN_VERSION: ${{ steps.resolve.outputs.rin_version }}
+          RIN_COMMIT_SHA: ${{ steps.source_build.outputs.rin_sha }}
+          RIN_PLUGINS: ${{ vars.RIN_PLUGINS }}
+          WORKER_NAME: ${{ vars.WORKER_NAME }}
+          DB_NAME: ${{ vars.DB_NAME }}
+          D1_LOCATION: ${{ vars.D1_LOCATION }}
+          QUEUE_NAME: ${{ vars.QUEUE_NAME }}
+          SITE_DOMAIN: ${{ vars.SITE_DOMAIN }}
+          SITE_BUCKET_NAME: ${{ vars.SITE_BUCKET_NAME }}
+          WORKER_MIRROR_DOMAINS: ${{ vars.WORKER_MIRROR_DOMAINS }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_ZONE_NAME: ${{ vars.CLOUDFLARE_ZONE_NAME }}
+          WORKER_CUSTOM_DOMAINS: ${{ vars.WORKER_CUSTOM_DOMAINS }}
+          WORKER_CRONS: ${{ vars.WORKER_CRONS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bun run deploy
+
+      - name: Post-Deploy Smoke Test
+        if: github.repository != 'openRin/rin-template' && steps.check_secrets.outputs.configured == 'true'
+        env:
+          SITE_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          echo "Smoke testing ${SITE_URL}..."
+          HEALTH=$(curl --retry 5 --retry-delay 3 --retry-all-errors -sf "${SITE_URL}/api/v1/health")
+          echo "Health response: ${HEALTH}"
+          echo "${HEALTH}" | grep -q '"ok":true'
+
+          SETUP=$(curl --retry 5 --retry-delay 2 --retry-all-errors -sf "${SITE_URL}/api/v1/setup/status")
+          echo "Setup status: ${SETUP}"
+
+          check_url() {
+            local url="$1"
+            local status="000"
+            for attempt in 1 2 3 4 5 6; do
+              status=$(curl --retry 3 --retry-delay 2 -s -o /dev/null -w "%{http_code}" "${url}")
+              if [ "${status}" -eq 200 ]; then
+                echo "${url} -> HTTP ${status}"
+                return 0
+              fi
+              if [ "${status}" -eq 403 ] && [ "${attempt}" -lt 6 ]; then
+                echo "${url} -> HTTP 403 (waiting for R2 custom domain warmup, retry ${attempt}/5)..."
+                sleep 10
+                continue
+              fi
+              break
+            done
+            echo "${url} -> HTTP ${status}"
+            return 1
+          }
+
+          if echo "${SETUP}" | grep -q '"initialized":true'; then
+            if echo "${HEALTH}" | grep -q '"siteMirror":true'; then
+              PATHS=("/api/v1/site" "/")
+            else
+              PATHS=("/api/v1/site" "/" "/robots.txt" "/sitemap.xml" "/rss.xml")
+            fi
+            for path in "${PATHS[@]}"; do
+              check_url "${SITE_URL}${path}"
+            done
+          else
+            echo "Site not initialized yet; skipping public SSR/feed smoke checks."
+          fi
+
+          check_url "${SITE_URL}/admin/"

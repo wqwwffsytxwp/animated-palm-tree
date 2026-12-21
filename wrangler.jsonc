@@ -1,0 +1,54 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rin-blog",
+  "main": "./.rin/dist/web/server/index.js",
+  "no_bundle": true,
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"] }],
+  "assets": {
+    "directory": "./.rin/dist/web/client",
+    "binding": "ASSETS"
+  },
+  "compatibility_date": "2026-09-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rin-blog"
+    }
+  ],
+  "queues": {
+    "producers": [{ "binding": "TASK_QUEUE", "queue": "rin-blog-tasks" }],
+    "consumers": [{ "queue": "rin-blog-tasks", "max_batch_size": 1 }]
+  }
+  // Optional Cloudflare Free/Paid enhancements (uncomment as needed, or bind in Dashboard):
+  // "r2_buckets": [
+  //   // Media storage bucket (serve via separate origin e.g. media.example.com or /blob/*):
+  //   { "binding": "MEDIA_BUCKET", "bucket_name": "rin-blog-media" }
+  //   // Optional Static Page Cache bucket — MUST be a separate bucket from MEDIA_BUCKET
+  //   // (main site domain e.g. blog.example.com -> SITE_BUCKET, Worker only on /api/*):
+  //   // ,{ "binding": "SITE_BUCKET", "bucket_name": "rin-blog-site" }
+  // ],
+  // "images": {
+  //   "binding": "IMAGES"
+  // },
+  // "ratelimits": [
+  //   {
+  //     "name": "RATE_LIMITER",
+  //     "namespace_id": "1001",
+  //     "simple": { "limit": 60, "period": 60 }
+  //   }
+  // ],
+  // "ai": {
+  //   "binding": "AI"
+  // },
+  // "analytics_engine_datasets": [
+  //   { "binding": "ANALYTICS_ENGINE", "dataset": "rin_analytics" }
+  // ],
+  // "triggers": {
+  //   "crons": ["*/20 * * * *"]
+  // }
+}
